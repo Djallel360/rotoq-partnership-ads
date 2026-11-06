@@ -1,60 +1,118 @@
 #!/usr/bin/env python3
 """
-Pull Partnership Ads content tagging the brand from Meta, keep Reels inside a
-date window, rank by engagement, and append NEW rows to a Google Sheet.
+DAILY: keep the white-list table ("Instagram" tab) up to date.
 
-Why it's faster than the old version:
-  1. Early stop. Each discovery page is dated as soon as it arrives, and paging
-     stops once STOP_AFTER_OLD items in a row are older than DATE_FROM
-     (the edge returns newest first). No more pulling the whole history.
-  2. Graph Batch API: basic fields and views are fetched 50 per HTTP request
-     instead of one request per Reel.
-  3. Views are only fetched for media that survived the filters.
+Each run:
+  1. NEW CONTENT. Pages the Partnership Ads edge (content tagging the brand),
+     newest first, and adds a row for every Reel posted in the last
+     LOOKBACK_DAYS that isn't in the table yet:
+       N° = next number, post = "Post N" continuing that creator's count,
+       Partnership Status from Meta's permission flag, likes/comments filled.
+     Stops paging once it reaches content that's already in the table or too old.
+  2. REFRESH. Likes/Comments on rows published in the last REFRESH_DAYS.
+  3. FOLLOWERS. Follower count for every creator in the table (e.g. "252K").
+  4. RENAMES. Keeps a "Creator IDs" tab (handle -> Instagram id + one media id).
+     When a creator changed their @handle, the old one stops working; the script
+     looks up the current handle from one of their posts, updates IG Handle on
+     their rows and carries on.
+  5. CLICKUP. Posts a summary in a ClickUp chat channel: what was added, renames,
+     creators to check, and GOOD PERFORMERS. When there is a good performer the
+     message is assigned to you, so ClickUp notifies you. If the run crashes,
+     it posts the error instead.
 
-CONFIRM THE ACCOUNT: the script prints the IG @username at startup.
-RotoQ and Tote & Carry have DIFFERENT IG user ids.
+Never touches: Views, Ads Launch Status, costs, ROAS, formulas, manual columns.
 
-Uses your existing ad_config.py: ACCESS_TOKEN, META_API_VERSION, IG_USER_ID,
-CREDENTIALS_FILE, TOKEN_FILE (same OAuth token.json as the whitelist script).
-Writes to its OWN spreadsheet, separate from the whitelist one: created on the
-first run, its id saved to partnership_sheet_id.txt and reused after that.
-Optional in ad_config: PARTNERSHIP_SPREADSHEET_ID, PARTNERSHIP_SHEET_NAME.
+DRY_RUN = True: nothing is written, every planned change goes to the log CSV.
 
-GitHub Actions: every setting above can also come from an environment variable
-of the same name (env wins over ad_config), so the workflow never needs
-ad_config.py. Extra env-only knobs: LOOKBACK_DAYS (rolling window, e.g. 14),
-DATE_FROM / DATE_TO (explicit window), UPDATE_EXISTING (true/false).
+Config from ad_config.py or env vars (env wins, for GitHub Actions):
+  ACCESS_TOKEN, IG_USER_ID, META_API_VERSION, CREDENTIALS_FILE, TOKEN_FILE,
+  WHITELIST_SPREADSHEET_ID, WHITELIST_SHEET_TAB, DRY_RUN, LOOKBACK_DAYS, REFRESH_DAYS
 Requires: pip install requests google-api-python-client google-auth-oauthlib
 """
 
 import csv
-import os
-import sys
 import json
+import math
+import os
+import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
 import requests
-from requests.adapters import HTTPAdapter
 
-try:
-    from urllib3.util.retry import Retry
-except ImportError:
-    from requests.packages.urllib3.util.retry import Retry
+# =========================== WHERE TO WRITE ====================================
+SPREADSHEET_ID = "1N-vRGcJ7k8m6c5Nso_CMHbOsG6GUmiE-xwyTKT1lwVM"           # white-list spreadsheet (between /d/ and /edit)
+SHEET_TAB = "Instagram"
+# ===============================================================================
 
-# ------------------- CONFIG (env vars first, then ad_config) -------------------
-IN_CI = os.environ.get("GITHUB_ACTIONS") == "true"
+# ------------------------------- SETTINGS --------------------------------------
+DRY_RUN = False                # first runs: True. GitHub sets DRY_RUN=false.
+
+LOOKBACK_DAYS = 14            # add new Reels posted in the last N days
+REFRESH_DAYS = 30             # refresh likes/comments on rows from the last N days
+UPDATE_FOLLOWERS = True       # refresh every creator's follower count
+NEVER_DECREASE = True         # don't lower Likes/Comments (API excludes ad likes)
+ONLY_REELS = True
+EXCLUDE_CREATORS = ["team_rotoq"]       # never added or updated (no @)
+
+# Rename tracking
+REGISTRY_TAB = "Creator IDs"  # created automatically; safe to look at, don't edit ids
+AUTO_RENAME = True            # update IG Handle on all rows when a rename is found
+RESOLVE_SCAN_MAX = 150        # how deep to search the edge for a renamed creator's post
+
+# New-row values
+STATUS_IF_PERMISSION = "Active"        # Partnership Status when Meta says ads allowed
+STATUS_IF_NO_PERMISSION = "Not Requested"
+NEW_ROW_LAUNCH_STATUS = ""    # Ads Launch Status for new rows. Leave "" unless you
+                              # want the ad uploader to pick them up automatically.
+
+# Paging / limits
+STOP_AFTER_OLD = 25           # stop the edge after N items in a row that are known/too old
+DISCOVERY_LIMIT = 50
+BD_PAGE_SIZE = 50
+CALL_PAUSE = 0.4
+RATE_LIMIT_WAIT = 300
+RATE_LIMIT_MAX_WAIT = 20 * 60 # stop waiting after this; next daily run catches up
+SLOW_DOWN_AT = 85
+LOG_CSV = "daily_sync_log.csv"
+
+# ClickUp notification (token goes in ad_config.py or the CLICKUP_TOKEN secret)
+CLICKUP_WORKSPACE_ID = "90121494701"     # app.clickup.com/<THIS NUMBER>/...
+CLICKUP_CHANNEL_ID = "2kxuhr5d-672"       # channel URL .../chat/r/<THIS> or .../v/cn/<THIS>
+CLICKUP_NOTIFY_USER_ID = "99802143"   # Djallel Zaaf (djallel@squadz360.com)
+CLICKUP_NOTIFY_NAME = "Djallel Zaaf"
+CLICKUP_SEND_TO = "both"            # "dm" = direct message to CLICKUP_NOTIFY_USER_ID, "channel" = CLICKUP_CHANNEL_ID
+BRAND_LABEL = "RotoQ 360"
+NOTIFY_WHEN_NOTHING_NEW = True    # False = only post when something was added/flagged
+NOTIFY_IN_DRY_RUN = False         # dry runs print the message instead of posting
+
+# Good performer: a video counts as one when it has at least GOOD_MIN_LIKES and
+#   - its likes are >= GOOD_VS_MEDIAN x the creator's median likes in the table
+#     (only for creators with at least GOOD_MIN_HISTORY rows), or
+#   - (likes + comments) / followers >= GOOD_ENGAGEMENT_RATE
+# Checked on new rows, and on refreshed rows the first time they cross the line.
+GOOD_MIN_LIKES = 200
+GOOD_VS_MEDIAN = 2.0
+GOOD_MIN_HISTORY = 3
+GOOD_ENGAGEMENT_RATE = 0.05
+
+# Headers in row 1 (case-insensitive)
+H_NUM, H_HANDLE, H_FOLLOWERS, H_NAME = "N°", "IG Handle", "Followers", "IG Link"
+H_STATUS, H_POST, H_LINK, H_DATE = "Partnership Status", "post", "Content (Video) Link", "Date Published"
+H_LIKES, H_COMMENTS, H_LAUNCH = "Likes", "Comments", "Ads Launch Status"
+# -------------------------------------------------------------------------------
 
 try:
     import ad_config as _ad_config
 except ImportError:
-    _ad_config = None                 # normal on GitHub: everything comes from env
+    _ad_config = None
 
 
 def _cfg(name, default=""):
-    v = os.environ.get(name)
-    if v is not None and v.strip() != "":
-        return v.strip()
+    v = (os.environ.get(name) or "").strip()
+    if v:
+        return v
     if _ad_config is not None and hasattr(_ad_config, name):
         return getattr(_ad_config, name)
     return default
@@ -63,344 +121,384 @@ def _cfg(name, default=""):
 ACCESS_TOKEN = _cfg("ACCESS_TOKEN")
 IG_USER_ID = _cfg("IG_USER_ID")
 META_API_VERSION = _cfg("META_API_VERSION", "v21.0")
-PARTNERSHIP_SPREADSHEET_ID = _cfg("PARTNERSHIP_SPREADSHEET_ID")   # "" = create one, then reuse
-PARTNERSHIP_SHEET_NAME = _cfg("PARTNERSHIP_SHEET_NAME")   # "" = auto "Partnership_<ig username>"
 CREDENTIALS_FILE = _cfg("CREDENTIALS_FILE", "credentials.json")
 TOKEN_FILE = _cfg("TOKEN_FILE", "token.json")
+SPREADSHEET_ID = (os.environ.get("WHITELIST_SPREADSHEET_ID") or "").strip() or SPREADSHEET_ID
+SHEET_TAB = (os.environ.get("WHITELIST_SHEET_TAB") or "").strip() or SHEET_TAB
+if (os.environ.get("DRY_RUN") or "").strip():
+    DRY_RUN = os.environ["DRY_RUN"].strip().lower() in ("1", "true", "yes")
+LOOKBACK_DAYS = int(_cfg("LOOKBACK_DAYS", LOOKBACK_DAYS))
+REFRESH_DAYS = int(_cfg("REFRESH_DAYS", REFRESH_DAYS))
 
-_missing = [n for n, v in (("ACCESS_TOKEN", ACCESS_TOKEN), ("IG_USER_ID", IG_USER_ID)) if not v]
-if _missing:
-    sys.exit(f"Missing config: {', '.join(_missing)} (set in ad_config.py or as env vars).")
+CLICKUP_TOKEN = _cfg("CLICKUP_TOKEN")
+CLICKUP_WORKSPACE_ID = _cfg("CLICKUP_WORKSPACE_ID", CLICKUP_WORKSPACE_ID)
+CLICKUP_CHANNEL_ID = _cfg("CLICKUP_CHANNEL_ID", CLICKUP_CHANNEL_ID)
+CLICKUP_NOTIFY_USER_ID = str(_cfg("CLICKUP_NOTIFY_USER_ID", CLICKUP_NOTIFY_USER_ID))
+CLICKUP_SEND_TO = str(_cfg("CLICKUP_SEND_TO", CLICKUP_SEND_TO)).strip().lower()
 
-# Must match the scopes token.json was created with, or the refresh fails
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive.readonly",
-]
-
+IN_CI = os.environ.get("GITHUB_ACTIONS") == "true"
 GRAPH = f"https://graph.facebook.com/{META_API_VERSION}"
-
-# ------------------------- SCRIPT-LOCAL SETTINGS -------------------------------
-# --- DATE WINDOW (post date, inclusive, UTC) ---
-DATE_FROM = "2026-08-25"      # "" = no lower bound (also disables early stop)
-DATE_TO   = "2026-10-13"      # "" = no upper bound
-ONLY_REELS = True
-
-# --- SPEED ---
-STOP_EARLY = True             # stop paging once we're past DATE_FROM
-STOP_AFTER_OLD = 25           # consecutive too-old items before stopping
-                              # (buffer in case the edge is slightly out of order)
-DISCOVERY_LIMIT = 50
-MEDIA_RELATIONSHIP = ["IS_TAGGED"]   # add "OWNED" to include the brand's own posts
-RESUME_AFTER = ""             # paste the resume cursor here if the ~150 ceiling hits
-MAX_DATA_ERR_RETRIES = 3
-
-MEDIA_IDS = []                # optional: paste ids to skip discovery entirely
-
-# --- PERMISSION ---
-CHECK_PERMISSION = True       # adds can_run_partnership_ad column
-ONLY_PERMISSIONED = False     # keep only rows where it's True
-
-# --- METRICS / RANKING ---
-FETCH_VIEWS = True
-SORT_BY = "engagement"        # "engagement" | "views" | "weighted"
-W_VIEW = 0.0
-
-# --- GOOGLE SHEET ---
-NEW_SPREADSHEET_TITLE = "Partnership Reels Tracker"   # name of the file it creates
-SHEET_ID_FILE = "partnership_sheet_id.txt"            # remembers the created file
-# Tab comes from PARTNERSHIP_SHEET_NAME in ad_config (created if missing)
-UPDATE_EXISTING = False       # True = also refresh metrics on rows already in the sheet
-ALSO_WRITE_CSV = False
-OUTPUT_CSV = "partnership_content_engagement.csv"
-
-# Env overrides (used by GitHub Actions). Explicit dates > LOOKBACK_DAYS > defaults above.
-_lookback = _cfg("LOOKBACK_DAYS")
-if _lookback:
-    DATE_FROM = (datetime.now(timezone.utc) - timedelta(days=int(_lookback))).strftime("%Y-%m-%d")
-    DATE_TO = ""
-if os.environ.get("DATE_FROM", "").strip():
-    DATE_FROM = os.environ["DATE_FROM"].strip()
-if os.environ.get("DATE_TO", "").strip():
-    DATE_TO = os.environ["DATE_TO"].strip()
-if os.environ.get("UPDATE_EXISTING", "").strip():
-    UPDATE_EXISTING = os.environ["UPDATE_EXISTING"].strip().lower() in ("1", "true", "yes")
-
-# --- PACING / NETWORK ---
-PAGE_PAUSE = 0.3
-METRIC_PAUSE = 0.2
-TIMEOUT = (15, 45)
-NET_ATTEMPTS = 3
-# -------------------------------------------------------------------------------
-
-COLS = ["media_id", "creator", "content_type", "views", "likes", "comments",
-        "engagement", "can_run_partnership_ad", "posted", "permalink", "pulled_at"]
-# Columns refreshed when UPDATE_EXISTING = True (manual columns are never touched)
-METRIC_COLS = ["views", "likes", "comments", "engagement",
-               "can_run_partnership_ad", "pulled_at"]
-
-BASIC_FIELDS = ("id,media_type,media_product_type,like_count,comments_count,"
-                "permalink,timestamp,username")
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets",
+          "https://www.googleapis.com/auth/drive.readonly"]
 
 
-# ================================ HTTP =========================================
-def _make_session():
-    s = requests.Session()
-    retry = Retry(total=3, connect=3, read=2, backoff_factor=1.5,
-                  status_forcelist=[429, 500, 502, 503, 504],
-                  respect_retry_after_header=True, raise_on_status=False)
+# ================================ HELPERS ======================================
+def clean_handle(h):
+    return re.sub(r"\s+", "", str(h or "")).lstrip("@").lower()
+
+
+def shortcode(link):
+    m = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", str(link or ""))
+    return m.group(1) if m else None
+
+
+def parse_date(v):
+    if v in (None, ""):
+        return None
+    if isinstance(v, (int, float)):
+        return datetime(1899, 12, 30) + timedelta(days=float(v))
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(str(v).strip(), fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def to_int(v):
+    if v in (None, ""):
+        return None
     try:
-        retry.allowed_methods = frozenset(["GET", "POST"])
-    except Exception:
-        pass
-    adapter = HTTPAdapter(max_retries=retry)
-    s.mount("https://", adapter)
-    s.mount("http://", adapter)
+        return int(float(str(v).replace(",", "").strip()))
+    except ValueError:
+        return None
+
+
+def fmt_followers(n):
+    if n is None:
+        return None
+    if n >= 1_000_000:
+        s = f"{math.floor(n / 100_000) / 10:.1f}M"
+    elif n >= 100_000:
+        return f"{n // 1000}K"
+    elif n >= 1_000:
+        s = f"{math.floor(n / 100) / 10:.1f}K"
+    else:
+        return str(n)
+    return s.replace(".0M", "M").replace(".0K", "K")
+
+
+def _col(n):
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
     return s
 
 
-SESSION = _make_session()
+def _q(text):
+    """Escape text for use inside a sheet formula string."""
+    return str(text).replace('"', '""')
 
 
-def _request(method, url, params):
+# ================================ META =========================================
+class RateLimited(Exception):
+    pass
+
+
+def _usage_pct(resp):
+    pct, regain = 0, 0
+    try:
+        app = json.loads(resp.headers.get("X-App-Usage") or "{}")
+        pct = max([pct] + [v for v in app.values() if isinstance(v, (int, float))])
+        buc = json.loads(resp.headers.get("X-Business-Use-Case-Usage") or "{}")
+        for entries in buc.values():
+            for e in entries:
+                pct = max(pct, e.get("call_count", 0), e.get("total_time", 0),
+                          e.get("total_cputime", 0))
+                regain = max(regain, e.get("estimated_time_to_regain_access", 0))
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return pct, regain
+
+
+def graph_call(method, url, params):
     params = dict(params, access_token=ACCESS_TOKEN)
-    last = None
-    for i in range(NET_ATTEMPTS):
+    waited, net_fails = 0, 0
+    while True:
         try:
-            if method == "GET":
-                return SESSION.get(url, params=params, timeout=TIMEOUT).json()
-            return SESSION.post(url, data=params, timeout=TIMEOUT).json()
+            resp = (requests.get(url, params=params, timeout=(15, 60)) if method == "GET"
+                    else requests.post(url, data=params, timeout=(15, 90)))
+            r = resp.json()
         except (requests.exceptions.RequestException, ValueError) as e:
-            last = e
-            wait = 3 * (i + 1)
-            print(f"  (network issue: {type(e).__name__}; retry in {wait}s)", file=sys.stderr)
+            net_fails += 1
+            if net_fails >= 4:
+                return {"error": {"code": "network", "message": str(e)}}
+            time.sleep(10 * net_fails)
+            continue
+        pct, regain = _usage_pct(resp)
+        err = r.get("error") if isinstance(r, dict) else None
+        if err and err.get("code") in (4, 17, 32, 613):
+            wait = max(RATE_LIMIT_WAIT, regain * 60)
+            if waited + wait > RATE_LIMIT_MAX_WAIT:
+                raise RateLimited(err.get("message"))
+            print(f"    (hourly limit reached, waiting {wait // 60} min)", file=sys.stderr, flush=True)
             time.sleep(wait)
-    return {"error": {"code": "network", "message": str(last)}}
-
-
-def api_get(url, params):
-    return _request("GET", url, params)
-
-
-def api_post(url, params):
-    return _request("POST", url, params)
+            waited += wait
+            continue
+        if pct >= SLOW_DOWN_AT:
+            pause = 180 if pct >= 95 else 60
+            print(f"    (hourly quota {pct}% used, pausing {pause}s)", file=sys.stderr, flush=True)
+            time.sleep(pause)
+        return r
 
 
 def graph_batch(relative_urls):
-    """Run GETs through the Graph Batch API, 50 per HTTP call.
-    Returns one parsed body per url (None if that sub-request failed).
-    Unlike ?ids=, one bad id doesn't sink the other 49."""
+    """GETs through the Batch API, 50 per call. One body (or None) per url."""
     out = []
     for i in range(0, len(relative_urls), 50):
         chunk = relative_urls[i:i + 50]
-        batch = json.dumps([{"method": "GET", "relative_url": u} for u in chunk])
-        r = api_post(GRAPH, {"batch": batch, "include_headers": "false"})
+        r = graph_call("POST", GRAPH, {"batch": json.dumps(
+            [{"method": "GET", "relative_url": u} for u in chunk]), "include_headers": "false"})
         if not isinstance(r, list):
-            msg = r.get("error", {}).get("message") if isinstance(r, dict) else r
-            print(f"  Batch call failed: {msg}", file=sys.stderr)
+            print(f"  Batch call failed: {r.get('error', {}).get('message')}", file=sys.stderr)
             out.extend([None] * len(chunk))
             continue
         for j in range(len(chunk)):
             resp = r[j] if j < len(r) else None
-            if not resp or resp.get("code") != 200:
-                out.append(None)
-                continue
             try:
-                out.append(json.loads(resp.get("body") or "null"))
-            except ValueError:
+                out.append(json.loads(resp["body"]) if resp and resp.get("code") == 200 else None)
+            except (ValueError, KeyError, TypeError):
                 out.append(None)
-        if i + 50 < len(relative_urls):
-            time.sleep(METRIC_PAUSE)
     return out
 
 
-def _is_cost_error(err):
-    msg = (err.get("message") or "").lower()
-    return ("reduce the amount of data" in msg) or (err.get("code") == 1) or ("unknown error" in msg)
+BASIC_FIELDS = "id,media_product_type,like_count,comments_count,permalink,timestamp,username"
 
 
-# ============================== META DATA ======================================
-def account_identity():
-    r = api_get(f"{GRAPH}/{IG_USER_ID}", {"fields": "username"})
-    return None if "error" in r else r.get("username")
-
-
-def fetch_basic(media_ids):
-    bodies = graph_batch([f"{mid}?fields={BASIC_FIELDS}" for mid in media_ids])
-    return {mid: b for mid, b in zip(media_ids, bodies) if b}
-
-
-def fetch_views(items):
-    """items: list of (media_id, media_type). Returns {media_id: views}."""
-    ids = [mid for mid, mt in items if (mt or "").upper() != "IMAGE"]
-    bodies = graph_batch([f"{mid}/insights?metric=views" for mid in ids])
-    out = {}
-    for mid, b in zip(ids, bodies):
-        for m in (b or {}).get("data", []):
-            if m.get("name") == "views":
-                vals = m.get("values") or []
-                if vals:
-                    out[mid] = vals[0].get("value")
-    return out
-
-
-def filter_reason(d):
-    """None if the media passes, else why it was dropped."""
-    if not d:
-        return "fetch_failed"
-    if ONLY_REELS and (d.get("media_product_type") or "").upper() != "REELS":
-        return "not_reel"
-    day = (d.get("timestamp") or "")[:10]        # ISO date sorts lexicographically
-    if (DATE_FROM or DATE_TO) and not day:
-        return "no_date"
-    if DATE_FROM and day < DATE_FROM:
-        return "date"
-    if DATE_TO and day > DATE_TO:
-        return "date"
-    return None
-
-
-def new_stats():
-    return {"scanned": 0, "not_reel": 0, "date": 0, "no_date": 0, "fetch_failed": 0}
-
-
-def classify(seed, d, kept, stats):
-    reason = filter_reason(d)
-    if reason:
-        stats[reason] += 1
-    else:
-        kept.append(seed)
-
-
-def discover_in_window():
-    """Page through the edge, date each page as it arrives, stop once past DATE_FROM."""
-    base = f"{GRAPH}/{IG_USER_ID}/branded_content_advertisable_medias"
-    fields = "id,permalink,owner_id"
-    if CHECK_PERMISSION:
-        fields += ",has_permission_for_partnership_ad"   # lives on the edge object
-
-    limit, after, err_retries = DISCOVERY_LIMIT, (RESUME_AFTER or None), 0
-    kept, basic, stats = [], {}, new_stats()
-    old_streak = 0
-
+def edge_page(after, limit, fields):
+    params = {"fields": fields, "media_relationship": json.dumps(["IS_TAGGED"]), "limit": limit}
+    if after:
+        params["after"] = after
     while True:
-        params = {"fields": fields,
-                  "media_relationship": json.dumps(MEDIA_RELATIONSHIP),
-                  "limit": limit}
-        if after:
-            params["after"] = after
-        r = api_get(base, params)
+        r = graph_call("GET", f"{GRAPH}/{IG_USER_ID}/branded_content_advertisable_medias", params)
+        e = r.get("error") or {}
+        msg = (e.get("message") or "").lower()
+        if e and ("reduce the amount of data" in msg or e.get("code") == 1) and params["limit"] > 1:
+            params["limit"] = max(1, params["limit"] // 2)
+            continue
+        return r
 
+
+EDGE_FIELDS = "id,permalink,owner_id,has_permission_for_partnership_ad"
+
+
+def remember(edge_seen, page):
+    for it in page:
+        code = shortcode(it.get("permalink"))
+        if code:
+            edge_seen[code] = {"media_id": it["id"], "owner_id": it.get("owner_id")}
+
+
+def find_new_content(known_codes, cutoff_day, edge_seen):
+    """Edge pages, newest first. Only media NOT already in the table get their
+    details fetched. Stops after STOP_AFTER_OLD known/too-old items in a row.
+    Returns (new_items, cursor, scanned) so a rename search can keep going."""
+    after, streak, scanned = None, 0, 0
+    new, seen = [], set()
+    exclude = {clean_handle(x) for x in EXCLUDE_CREATORS}
+    while True:
+        r = edge_page(after, DISCOVERY_LIMIT, EDGE_FIELDS)
+        if "error" in r:
+            print(f"  Partnership edge stopped: {r['error'].get('message')}", file=sys.stderr)
+            return new, None, scanned
+        page = r.get("data", [])
+        if not page:
+            return new, None, scanned
+        scanned += len(page)
+        remember(edge_seen, page)
+        unknown = [it for it in page if shortcode(it.get("permalink")) not in known_codes]
+        details = dict(zip([it["id"] for it in unknown],
+                           graph_batch([f"{it['id']}?fields={BASIC_FIELDS}" for it in unknown])))
+        for it in page:
+            code = shortcode(it.get("permalink"))
+            if code in known_codes:
+                streak += 1
+                continue
+            d = details.get(it["id"]) or {}
+            code = code or shortcode(d.get("permalink"))
+            day = (d.get("timestamp") or "")[:10]
+            if code in known_codes or (day and day < cutoff_day):
+                streak += 1
+                continue
+            if not d or not code or code in seen:
+                continue
+            streak = 0
+            creator = clean_handle(d.get("username"))
+            if creator in exclude:
+                continue
+            if ONLY_REELS and (d.get("media_product_type") or "").upper() != "REELS":
+                continue
+            seen.add(code)
+            new.append({"code": code, "day": day, "ts": d.get("timestamp") or "",
+                        "creator": creator, "owner_id": it.get("owner_id"), "media_id": it["id"],
+                        "likes": d.get("like_count"), "comments": d.get("comments_count"),
+                        "permalink": d.get("permalink") or it.get("permalink") or "",
+                        "can_run": it.get("has_permission_for_partnership_ad")})
+        print(f"  ...edge scanned {scanned}, new {len(new)}", file=sys.stderr)
+        after = (r.get("paging", {}).get("cursors") or {}).get("after")
+        if not after or streak >= STOP_AFTER_OLD:
+            return new, after, scanned
+        time.sleep(CALL_PAUSE)
+
+
+def search_edge(after, scanned, edge_seen, targets):
+    """Keep paging the edge (cheap: no details) until one of each target creator's
+    posts is found, or RESOLVE_SCAN_MAX items in total."""
+    while after and scanned < RESOLVE_SCAN_MAX and not targets <= set(edge_seen):
+        r = edge_page(after, DISCOVERY_LIMIT, "id,permalink,owner_id")
+        if "error" in r:
+            break
+        page = r.get("data", [])
+        if not page:
+            break
+        scanned += len(page)
+        remember(edge_seen, page)
+        after = (r.get("paging", {}).get("cursors") or {}).get("after")
+        time.sleep(CALL_PAUSE)
+
+
+def current_usernames(media_ids):
+    """media id -> current @username of its owner (follows renames)."""
+    ids = list(media_ids)
+    bodies = graph_batch([f"{mid}?fields=username" for mid in ids])
+    return {mid: clean_handle((b or {}).get("username")) for mid, b in zip(ids, bodies) if b}
+
+
+def creator_info(username, wanted, since):
+    """Business Discovery: followers, display name, and like/comment counts for
+    `wanted` shortcodes, paging back to `since` (None = no posts needed)."""
+    out = {"followers": None, "name": None, "found": {}, "err": None}
+    after, pages = None, 0
+    while True:
+        if since is None:
+            fields = f"business_discovery.username({username}){{followers_count,name}}"
+        else:
+            media = (f"media.after({after}).limit({BD_PAGE_SIZE})" if after
+                     else f"media.limit({BD_PAGE_SIZE})")
+            fields = (f"business_discovery.username({username}){{followers_count,name,"
+                      f"{media}{{permalink,like_count,comments_count,timestamp}}}}")
+        r = graph_call("GET", f"{GRAPH}/{IG_USER_ID}", {"fields": fields})
         if "error" in r:
             e = r["error"]
-            if e.get("code") == "network":
-                print(f"  Network gave out. Keeping {len(kept)}.", file=sys.stderr)
-                break
-            if _is_cost_error(e) and limit > 1:
-                limit = max(1, limit // 2)
-                print(f"  (cost error; retrying with limit={limit})", file=sys.stderr)
-                continue
-            if _is_cost_error(e) and err_retries < MAX_DATA_ERR_RETRIES:
-                err_retries += 1
-                pause = 5 * err_retries
-                print(f"  (hiccup; retry {err_retries}/{MAX_DATA_ERR_RETRIES} in {pause}s)",
-                      file=sys.stderr)
-                time.sleep(pause)
-                continue
-            if _is_cost_error(e):
-                print(f"  Hit the ~150 depth ceiling after {stats['scanned']} scanned.",
-                      file=sys.stderr)
-                if after:
-                    print(f"  >> Paste into RESUME_AFTER and rerun:\n  {after}", file=sys.stderr)
-                break
-            print(f"  Discovery error: {e.get('message')}. Keeping {len(kept)}.",
-                  file=sys.stderr)
-            break
-
-        err_retries = 0
-        page = r.get("data", [])
-        page_basic = fetch_basic([it["id"] for it in page])
-        basic.update(page_basic)
-
-        for it in page:
-            d = page_basic.get(it["id"], {})
-            day = (d.get("timestamp") or "")[:10]
-            if day and DATE_FROM and day < DATE_FROM:
-                old_streak += 1
-            elif day:
-                old_streak = 0
-            seed = {"id": it["id"], "permalink": it.get("permalink", ""),
-                    "owner_id": it.get("owner_id", ""),
-                    "can_run": it.get("has_permission_for_partnership_ad")}
-            classify(seed, d, kept, stats)
-
-        stats["scanned"] += len(page)
-        print(f"  ...scanned {stats['scanned']}, kept {len(kept)}", file=sys.stderr)
-
-        after = (r.get("paging", {}).get("cursors") or {}).get("after")
-        if not after:
-            break
-        if STOP_EARLY and DATE_FROM and old_streak >= STOP_AFTER_OLD:
-            print(f"  Past {DATE_FROM} ({old_streak} older items in a row). Stopping early.")
-            break
-        time.sleep(PAGE_PAUSE)
-
-    return kept, basic, stats
+            out["err"] = f"{e.get('code')}/{e.get('error_subcode', '-')}: {e.get('message')}"
+            return out
+        bd = r.get("business_discovery", {})
+        out["followers"] = bd.get("followers_count", out["followers"])
+        out["name"] = bd.get("name") or out["name"]
+        if since is None:
+            return out
+        m = bd.get("media", {})
+        data = m.get("data", [])
+        last_ts = None
+        for it in data:
+            code = shortcode(it.get("permalink"))
+            if code in wanted:
+                out["found"][code] = {"likes": it.get("like_count"),
+                                      "comments": it.get("comments_count")}
+            last_ts = it.get("timestamp") or last_ts
+        pages += 1
+        new_after = (m.get("paging", {}).get("cursors") or {}).get("after")
+        if (not data or wanted <= set(out["found"]) or not new_after or new_after == after
+                or pages >= 20 or (last_ts and last_ts[:10] < since)):
+            return out
+        after = new_after
+        time.sleep(CALL_PAUSE)
 
 
-# ================================ ROWS =========================================
-def content_label(media_type, product_type):
-    p, m = (product_type or "").upper(), (media_type or "").upper()
-    if p == "REELS":
-        return "Reel"
-    if p == "STORY":
-        return "Story"
-    return {"CAROUSEL_ALBUM": "Carousel", "VIDEO": "Video", "IMAGE": "Image"}.get(m, p or m or "Unknown")
+# =============================== CLICKUP =======================================
+_dm_channel_id = None
 
 
-def fmt_ts(ts):
-    try:
-        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z").strftime("%Y-%m-%d %H:%M")
-    except (ValueError, TypeError):
-        return ts or ""
+def _clickup_headers():
+    return {"Authorization": CLICKUP_TOKEN, "Content-Type": "application/json"}
 
 
-def build_row(seed, d, views, pulled_at):
-    likes = d.get("like_count") or 0
-    comments = d.get("comments_count") or 0
-    v = views.get(seed["id"])
-    can_run = seed.get("can_run") if CHECK_PERMISSION else ""
-    return {
-        "media_id": str(seed["id"]),
-        "creator": d.get("username") or seed.get("owner_id", ""),
-        "content_type": content_label(d.get("media_type"), d.get("media_product_type")),
-        "views": v if v is not None else "",
-        "likes": likes,
-        "comments": comments,
-        "engagement": likes + comments,
-        "can_run_partnership_ad": "" if can_run is None else can_run,
-        "posted": fmt_ts(d.get("timestamp")),
-        "permalink": d.get("permalink") or seed.get("permalink", ""),
-        "pulled_at": pulled_at,
-    }
+def clickup_dm_channel():
+    """Channel id of the DM with CLICKUP_NOTIFY_USER_ID. ClickUp returns the
+    existing DM if there is one. If the token belongs to that same user, this
+    is the self-DM (no notifications: use a separate bot account's token)."""
+    global _dm_channel_id
+    if _dm_channel_id:
+        return _dm_channel_id
+    me = requests.get("https://api.clickup.com/api/v2/user",
+                      headers=_clickup_headers(), timeout=30).json()
+    token_owner = str((me.get("user") or {}).get("id", ""))
+    users = [] if token_owner == CLICKUP_NOTIFY_USER_ID else [CLICKUP_NOTIFY_USER_ID]
+    r = requests.post(f"https://api.clickup.com/api/v3/workspaces/{CLICKUP_WORKSPACE_ID}"
+                      f"/chat/channels/direct_message",
+                      json={"user_ids": users}, headers=_clickup_headers(), timeout=30)
+    if r.status_code >= 300:
+        raise RuntimeError(f"DM lookup failed: {r.status_code} {r.text[:300]}")
+    j = r.json()
+    _dm_channel_id = (j.get("data") if isinstance(j.get("data"), dict) else j).get("id")
+    if not _dm_channel_id:
+        raise RuntimeError(f"DM lookup returned no channel id: {str(j)[:300]}")
+    return _dm_channel_id
 
 
-def rank_key(row):
-    if SORT_BY == "views":
-        return row["views"] if isinstance(row["views"], int) else -1
-    if SORT_BY == "weighted":
-        v = row["views"] if isinstance(row["views"], int) else 0
-        return v * W_VIEW + row["likes"] + row["comments"]
-    return row["engagement"]
+def clickup_post(content, notify=False):
+    """Post a markdown message to the DM, the channel, or both (CLICKUP_SEND_TO).
+    When posting to the channel only, notify=True assigns the message to you."""
+    to_dm = CLICKUP_SEND_TO in ("dm", "both") and CLICKUP_NOTIFY_USER_ID
+    to_channel = CLICKUP_SEND_TO in ("channel", "both") and CLICKUP_CHANNEL_ID
+    if not (CLICKUP_TOKEN and CLICKUP_WORKSPACE_ID and (to_dm or to_channel)):
+        print("(ClickUp not configured: message not sent)", file=sys.stderr)
+        return
+    targets = ([("DM", None)] if to_dm else []) + ([("channel", CLICKUP_CHANNEL_ID)] if to_channel else [])
+    for label, channel in targets:
+        body = {"type": "message", "content": content, "content_format": "text/md"}
+        if label == "channel" and notify and not to_dm and CLICKUP_NOTIFY_USER_ID:
+            body["assignee"] = CLICKUP_NOTIFY_USER_ID
+            body["followers"] = [CLICKUP_NOTIFY_USER_ID]
+        try:
+            channel = channel or clickup_dm_channel()
+            url = (f"https://api.clickup.com/api/v3/workspaces/{CLICKUP_WORKSPACE_ID}"
+                   f"/chat/channels/{channel}/messages")
+            r = requests.post(url, json=body, timeout=30, headers=_clickup_headers())
+            if r.status_code >= 300:
+                print(f"ClickUp {label} message failed: {r.status_code} {r.text[:300]}", file=sys.stderr)
+            else:
+                print(f"ClickUp message sent ({label}).")
+        except (requests.exceptions.RequestException, RuntimeError, ValueError) as e:
+            print(f"ClickUp {label} message failed: {e}", file=sys.stderr)
+
+def _median(nums):
+    nums = sorted(n for n in nums if n is not None)
+    if not nums:
+        return None
+    mid = len(nums) // 2
+    return nums[mid] if len(nums) % 2 else (nums[mid - 1] + nums[mid]) / 2
 
 
-# =============================== OUTPUT ========================================
+def good_reason(likes, comments, followers, median, history):
+    """Why a video counts as a good performer, or None."""
+    likes, comments = likes or 0, comments or 0
+    if likes < GOOD_MIN_LIKES:
+        return None
+    why = []
+    if median and history >= GOOD_MIN_HISTORY and likes >= GOOD_VS_MEDIAN * median:
+        why.append(f"{likes / median:.1f}x their usual likes")
+    if followers and (likes + comments) / followers >= GOOD_ENGAGEMENT_RATE:
+        why.append(f"{(likes + comments) / followers:.1%} engagement")
+    return ", ".join(why) or None
+
+
+# =============================== GOOGLE ========================================
 def get_google_creds():
-    """Same OAuth flow as your whitelist setup: reuses token.json, refreshes it."""
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-
     creds = None
     if os.path.exists(TOKEN_FILE):
         creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
@@ -409,176 +507,369 @@ def get_google_creds():
             try:
                 creds.refresh(Request())
             except RefreshError as e:
-                sys.exit(f"Google token refresh failed ({e}). Re-run the script locally to "
-                         f"get a fresh token.json, then update the GOOGLE_TOKEN_JSON secret.")
+                sys.exit(f"Google token refresh failed ({e}). Re-run locally to get a new "
+                         f"token.json (and update the GOOGLE_TOKEN_JSON secret).")
         elif IN_CI:
-            sys.exit("No usable Google token in CI. Add your token.json contents as the "
-                     "GOOGLE_TOKEN_JSON secret (it needs a refresh_token).")
+            sys.exit("No usable Google token in CI: set the GOOGLE_TOKEN_JSON secret.")
         else:
             from google_auth_oauthlib.flow import InstalledAppFlow
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)
-            creds = flow.run_local_server(port=0)
+            creds = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, SCOPES)\
+                .run_local_server(port=0)
         with open(TOKEN_FILE, "w") as f:
             f.write(creds.to_json())
     return creds
 
 
-def _col(n):
-    """1 -> A, 27 -> AA"""
-    s = ""
-    while n:
-        n, r = divmod(n - 1, 26)
-        s = chr(65 + r) + s
-    return s
+REG_HEADER = ["handle", "ig_user_id", "sample_media_id", "previous_handles", "last_seen"]
 
 
-def get_or_create_spreadsheet(ss, first_tab):
-    """config/env id > saved id > create a brand-new spreadsheet (and save its id)."""
-    if PARTNERSHIP_SPREADSHEET_ID:
-        return PARTNERSHIP_SPREADSHEET_ID
-    if os.path.exists(SHEET_ID_FILE):
-        sid = open(SHEET_ID_FILE).read().strip()
-        if sid:
-            return sid
-    if IN_CI:
-        sys.exit("PARTNERSHIP_SPREADSHEET_ID isn't set. On GitHub the runner is wiped after "
-                 "each run, so it would create a new spreadsheet every time. Add the id "
-                 "(from partnership_sheet_id.txt or the sheet URL) as a repo variable.")
-    created = ss.create(body={
-        "properties": {"title": NEW_SPREADSHEET_TITLE},
-        "sheets": [{"properties": {"title": first_tab}}],
-    }, fields="spreadsheetId,spreadsheetUrl").execute()
-    sid = created["spreadsheetId"]
-    with open(SHEET_ID_FILE, "w") as f:
-        f.write(sid)
-    print(f"Created new spreadsheet '{NEW_SPREADSHEET_TITLE}':\n  {created['spreadsheetUrl']}")
-    print(f"  (id saved to {SHEET_ID_FILE}; later runs reuse it)")
-    return sid
+def read_registry(ss, tab):
+    q = "'" + tab.replace("'", "''") + "'"
+    try:
+        vals = ss.values().get(spreadsheetId=SPREADSHEET_ID, range=q).execute().get("values", [])
+    except Exception:
+        return {}                                   # tab doesn't exist yet
+    reg = {}
+    for row in vals[1:]:
+        row = (row + [""] * 5)[:5]
+        h = clean_handle(row[0])
+        if h:
+            reg[h] = dict(zip(REG_HEADER, row), handle=h)
+    return reg
 
 
-def push_to_sheet(rows, tab):
-    """Append rows whose media_id isn't in the tab yet. Returns (added, updated)."""
-    from googleapiclient.discovery import build
-
-    ss = build("sheets", "v4", credentials=get_google_creds(),
-               cache_discovery=False).spreadsheets()
-    q = "'" + tab.replace("'", "''") + "'"        # safe for names like Tote&Carry
-    sid = get_or_create_spreadsheet(ss, tab)
-
-    meta = ss.get(spreadsheetId=sid, fields="sheets.properties.title").execute()
-    if tab not in [s["properties"]["title"] for s in meta.get("sheets", [])]:
-        ss.batchUpdate(spreadsheetId=sid,
-                       body={"requests": [{"addSheet": {"properties": {"title": tab}}}]}).execute()
-        print(f"Created tab '{tab}'.")
-
-    existing = ss.values().get(spreadsheetId=sid, range=q).execute().get("values", [])
-    if not existing or not any(existing[0]):
-        ss.values().update(spreadsheetId=sid, range=f"{q}!A1",
-                           valueInputOption="RAW", body={"values": [COLS]}).execute()
-        existing = [COLS]
-    header = existing[0]
-    if "media_id" not in header:
-        raise SystemExit(f"Tab '{tab}' has no 'media_id' header in row 1.")
-
-    # Map existing media_id -> sheet row number (header is row 1)
-    id_col = header.index("media_id")
-    row_of = {r[id_col]: n for n, r in enumerate(existing[1:], start=2)
-              if len(r) > id_col and r[id_col]}
-
-    # Write by header name, so reordered or extra manual columns stay aligned
-    def as_list(row):
-        return [row.get(h, "") for h in header]
-
-    new = [as_list(r) for r in rows if r["media_id"] not in row_of]
-    if new:
-        # RAW keeps media_id as text (USER_ENTERED would round long ids)
-        ss.values().append(spreadsheetId=sid, range=f"{q}!A1",
-                           valueInputOption="RAW", insertDataOption="INSERT_ROWS",
-                           body={"values": new}).execute()
-
-    updated = 0
-    if UPDATE_EXISTING:
-        data = []
-        for r in rows:
-            n = row_of.get(r["media_id"])
-            if not n:
-                continue
-            for c in METRIC_COLS:
-                if c in header:
-                    data.append({"range": f"{q}!{_col(header.index(c) + 1)}{n}",
-                                 "values": [[r[c]]]})
-            updated += 1
-        if data:
-            ss.values().batchUpdate(spreadsheetId=sid,
-                                    body={"valueInputOption": "RAW", "data": data}).execute()
-
-    return len(new), updated
-
-
-def write_csv(rows):
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=COLS)
-        w.writeheader()
-        w.writerows(rows)
-    print(f"Also wrote {len(rows)} rows to {OUTPUT_CSV}.")
+def write_registry(ss, tab, reg):
+    q = "'" + tab.replace("'", "''") + "'"
+    meta = ss.get(spreadsheetId=SPREADSHEET_ID, fields="sheets.properties.title").execute()
+    if tab not in [x["properties"]["title"] for x in meta.get("sheets", [])]:
+        ss.batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": [
+            {"addSheet": {"properties": {"title": tab}}}]}).execute()
+    rows = [REG_HEADER] + [[r.get(k, "") for k in REG_HEADER]
+                           for _, r in sorted(reg.items())]
+    ss.values().clear(spreadsheetId=SPREADSHEET_ID, range=q).execute()
+    ss.values().update(spreadsheetId=SPREADSHEET_ID, range=f"{q}!A1",
+                       valueInputOption="RAW", body={"values": rows}).execute()
 
 
 # ================================ MAIN =========================================
 def main():
     t0 = time.time()
-    who = account_identity()
-    if not who:
-        print(f"Could not resolve @username for id {IG_USER_ID}. Check the id/token "
-              f"(is ACCESS_TOKEN for the same brand as IG_USER_ID?).", file=sys.stderr)
-        sys.exit(1)
-    tab = PARTNERSHIP_SHEET_NAME or f"Partnership_{who}"
-    print(f"IG account: @{who}  (id {IG_USER_ID})  <- confirm this is the right brand")
-    print(f"Writing to tab: '{tab}'\n")
+    if not (ACCESS_TOKEN and IG_USER_ID and SPREADSHEET_ID):
+        sys.exit("Set ACCESS_TOKEN + IG_USER_ID (ad_config) and SPREADSHEET_ID (top of script).")
+    today = datetime.now(timezone.utc).replace(tzinfo=None)
+    cutoff_day = (today - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    refresh_since = (today - timedelta(days=REFRESH_DAYS)).strftime("%Y-%m-%d")
 
-    print(f"Window: {DATE_FROM or '-inf'} .. {DATE_TO or '+inf'}"
-          f"{'  (Reels only)' if ONLY_REELS else ''}")
+    from googleapiclient.discovery import build
+    ss = build("sheets", "v4", credentials=get_google_creds(), cache_discovery=False).spreadsheets()
+    q = "'" + SHEET_TAB.replace("'", "''") + "'"
+    values = ss.values().get(spreadsheetId=SPREADSHEET_ID, range=q,
+                             valueRenderOption="UNFORMATTED_VALUE").execute().get("values", [])
+    if not values:
+        sys.exit(f"Tab '{SHEET_TAB}' is empty or missing.")
+    header_raw = values[0]
+    header = [str(h).strip().lower() for h in header_raw]
 
-    if MEDIA_IDS:
-        basic, kept, stats = fetch_basic(MEDIA_IDS), [], new_stats()
-        for mid in MEDIA_IDS:
-            classify({"id": mid, "permalink": "", "owner_id": "", "can_run": None},
-                     basic.get(mid, {}), kept, stats)
-        stats["scanned"] = len(MEDIA_IDS)
+    def col(name):
+        n = name.strip().lower()
+        if n not in header:
+            sys.exit(f"Header '{name}' not found in row 1 of '{SHEET_TAB}'. Found: {header_raw}")
+        return header.index(n)
+
+    C = {k: col(v) for k, v in dict(num=H_NUM, handle=H_HANDLE, followers=H_FOLLOWERS,
+                                    name=H_NAME, status=H_STATUS, post=H_POST, link=H_LINK,
+                                    date=H_DATE, likes=H_LIKES, comments=H_COMMENTS,
+                                    launch=H_LAUNCH).items()}
+
+    def cell(row, key):
+        i = C[key]
+        return row[i] if i < len(row) else ""
+
+    # --- read the table ---
+    known_codes, creators, max_num = set(), {}, 0
+    code_owner = {}                                 # shortcode -> table handle
+    exclude = {clean_handle(x) for x in EXCLUDE_CREATORS}
+    for n, row in enumerate(values[1:], start=2):
+        max_num = max(max_num, to_int(cell(row, "num")) or 0)
+        h, code = clean_handle(cell(row, "handle")), shortcode(cell(row, "link"))
+        if code:
+            known_codes.add(code)
+        if not h or h in exclude:
+            continue
+        if code:
+            code_owner[code] = h
+        c = creators.setdefault(h, {"rows": [], "max_post": 0, "recent": {}})
+        m = re.search(r"(\d+)", str(cell(row, "post")))
+        if m:
+            c["max_post"] = max(c["max_post"], int(m.group(1)))
+        c["rows"].append((n, row))
+        d = parse_date(cell(row, "date"))
+        if code and d and d.strftime("%Y-%m-%d") >= refresh_since:
+            c["recent"][code] = (n, row)
+
+    print(f"{'DRY RUN, nothing will be written. ' if DRY_RUN else ''}Table: {len(values) - 1} rows, "
+          f"{len(creators)} creators, last N° {max_num}.")
+    print(f"New Reels since {cutoff_day} | refresh likes since {refresh_since}\n")
+
+    updates, log = [], []
+    stats = dict(new=0, likes=0, comments=0, followers=0, kept_higher=0, failed=0, renamed=0)
+
+    def set_cell(n, key, old, new, h, code):
+        updates.append({"range": f"{q}!{_col(C[key] + 1)}{n}", "values": [[new]]})
+        log.append(["update", n, h, code, key, old, new])
+
+    registry = read_registry(ss, REGISTRY_TAB)
+    today_s = today.strftime("%Y-%m-%d")
+    edge_seen = {}
+
+    def register(h, owner_id=None, media_id=None):
+        r = registry.setdefault(h, {"handle": h})
+        if owner_id:
+            r["ig_user_id"] = str(owner_id)
+        if media_id:
+            r["sample_media_id"] = str(media_id)
+        r["last_seen"] = today_s
+
+    try:
+        # --- 1. new content ---
+        print("Checking Partnership Ads for new Reels...")
+        new_items, edge_after, edge_scanned = find_new_content(known_codes, cutoff_day, edge_seen)
+        print(f"Found {len(new_items)} new Reel(s).\n")
+
+        # --- 2 + 3. creators: followers, names, recent likes/comments ---
+        todo = set(creators) if UPDATE_FOLLOWERS else {h for h, c in creators.items() if c["recent"]}
+        todo |= {it["creator"] for it in new_items if it["creator"]}
+        info = {}
+        print(f"Updating {len(todo)} creator(s)...")
+        for i, h in enumerate(sorted(todo), 1):
+            c = creators.get(h, {"recent": {}})
+            wanted = set(c["recent"])
+            info[h] = creator_info(h, wanted, refresh_since if wanted else None)
+            time.sleep(CALL_PAUSE)
+
+        # --- 4. renames: handles that stopped working ---
+        if not registry:                            # first run: fill the Creator IDs tab
+            print("First run: building the Creator IDs tab from the Partnership Ads edge...")
+            search_edge(edge_after, edge_scanned, edge_seen, set(code_owner))
+        for code, e in edge_seen.items():           # learn ids from what the edge showed
+            if code in code_owner:
+                register(code_owner[code], e["owner_id"], e["media_id"])
+        for it in new_items:
+            register(it["creator"], it["owner_id"], it["media_id"])
+
+        broken = [h for h, inf in info.items() if inf["err"] and "2207013" in inf["err"]]
+        renamed = {}
+        if broken:
+            need = {h for h in broken if not registry.get(h, {}).get("sample_media_id")}
+            if need:                                 # look deeper on the edge for their posts
+                targets = {code for code, h in code_owner.items() if h in need}
+                search_edge(edge_after, edge_scanned, edge_seen, targets)
+                for code, e in edge_seen.items():
+                    if code_owner.get(code) in need:
+                        register(code_owner[code], e["owner_id"], e["media_id"])
+            mids = {registry[h]["sample_media_id"]: h for h in broken
+                    if registry.get(h, {}).get("sample_media_id")}
+            for mid, now in current_usernames(mids).items():
+                old = mids[mid]
+                if now and now != old:
+                    retry = creator_info(now, set(creators[old]["recent"]),
+                                         refresh_since if creators[old]["recent"] else None)
+                    if not retry["err"]:
+                        info[old] = retry
+                        renamed[old] = now
+        for h, inf in info.items():
+            if inf["err"]:
+                stats["failed"] += 1
+                last = creators.get(h, {}).get("rows", [])
+                link = cell(last[-1][1], "link") if last else ""
+                print(f"  @{h}: {inf['err']}  -> check manually: {link}", file=sys.stderr)
+        for old, now in renamed.items():
+            print(f"  RENAMED @{old} -> @{now}")
+            r = registry.pop(old, {"handle": old})
+            prev = [x for x in str(r.get("previous_handles", "")).split(",") if x]
+            r.update(handle=now, previous_handles=",".join(prev + [old]), last_seen=today_s)
+            registry[now] = r
+    except RateLimited as e:
+        sys.exit(f"\nMeta hourly limit still hit after {RATE_LIMIT_MAX_WAIT // 60} min ({e}). "
+                 f"Nothing written; the next run will catch up.")
+
+    # --- plan updates on existing rows ---
+    good, needs_check = [], []
+    medians = {h: (_median([to_int(cell(r, "likes")) for _, r in c["rows"]]), len(c["rows"]))
+               for h, c in creators.items()}
+    for h, inf in info.items():
+        if inf["err"] and h not in renamed:
+            last = creators.get(h, {}).get("rows", [])
+            needs_check.append((h, cell(last[-1][1], "link") if last else ""))
+    for h, c in creators.items():
+        inf = info.get(h)
+        if not inf:
+            continue
+        new_foll = fmt_followers(inf["followers"])
+        if UPDATE_FOLLOWERS and new_foll:
+            for n, row in c["rows"]:
+                if str(cell(row, "followers")).strip() != new_foll:
+                    set_cell(n, "followers", cell(row, "followers"), new_foll, h, "")
+                    stats["followers"] += 1
+        for code, (n, row) in c["recent"].items():
+            m = inf["found"].get(code)
+            if not m:
+                continue
+            old_l, old_c = to_int(cell(row, "likes")), to_int(cell(row, "comments"))
+            new_l = max(x for x in (old_l, m.get("likes"), 0) if x is not None)
+            new_c = max(x for x in (old_c, m.get("comments"), 0) if x is not None)
+            med, hist = medians.get(h, (None, 0))
+            why = good_reason(new_l, new_c, inf["followers"], med, hist)
+            if why and not good_reason(old_l, old_c, inf["followers"], med, hist):
+                good.append({"h": renamed.get(h, h), "post": cell(row, "post"), "likes": new_l,
+                             "link": shortcode(cell(row, "link")), "why": why, "new": False})
+            for key in ("likes", "comments"):
+                new = m.get(key)
+                if new is None:
+                    continue
+                old = to_int(cell(row, key))
+                if old == new:
+                    continue
+                if NEVER_DECREASE and old is not None and new < old:
+                    stats["kept_higher"] += 1
+                    log.append(["kept_higher", n, h, code, key, old, new])
+                    continue
+                set_cell(n, key, cell(row, key), new, h, code)
+                stats[key] += 1
+
+    if AUTO_RENAME:
+        for old, now in renamed.items():
+            for n, row in creators[old]["rows"]:
+                set_cell(n, "handle", cell(row, "handle"), f"@{now}", now, "")
+                stats["renamed"] += 1
+            creators[now] = creators.pop(old)      # new posts continue the same numbering
+
+    # --- build new rows: oldest first, post numbers continue per creator ---
+    new_rows, added = [], []
+    for it in sorted(new_items, key=lambda x: x["ts"]):
+        h = it["creator"]
+        c = creators.setdefault(h, {"rows": [], "max_post": 0, "recent": {}})
+        c["max_post"] += 1
+        max_num += 1
+        inf = info.get(h) or {}
+        display = inf.get("name") or h
+        link = f"instagram.com/reel/{it['code']}/"
+        row = [""] * len(header_raw)
+        vals = {
+            "num": max_num,
+            "handle": f"@{h}",
+            "followers": fmt_followers(inf.get("followers")) or "",
+            "name": f'=HYPERLINK("https://www.instagram.com/{h}/","{_q(display)}")',
+            "status": STATUS_IF_PERMISSION if it["can_run"] is True else STATUS_IF_NO_PERMISSION,
+            "post": f"Post {c['max_post']}",
+            "link": f'=HYPERLINK("https://{link}","{link}")',
+            "date": it["day"],
+            "likes": it["likes"] if it["likes"] is not None else "",
+            "comments": it["comments"] if it["comments"] is not None else "",
+            "launch": NEW_ROW_LAUNCH_STATUS,
+        }
+        for k, v in vals.items():
+            row[C[k]] = v
+        new_rows.append(row)
+        stats["new"] += 1
+        med, hist = medians.get(h, (None, 0))
+        why = good_reason(it["likes"], it["comments"], inf.get("followers"), med, hist)
+        added.append({"h": h, "post": f"Post {c['max_post']}", "likes": it["likes"] or 0,
+                      "link": it["code"], "why": why, "new": True, "can_run": it["can_run"]})
+        if why:
+            good.append(added[-1])
+        log.append(["new_row", "", h, it["code"], "post", "", f"Post {c['max_post']}"])
+        print(f"  + @{h} Post {c['max_post']}  {it['day']}  {link}")
+
+    # --- write ---
+    with open(LOG_CSV, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["action", "sheet_row", "creator", "shortcode", "field", "old", "new"])
+        w.writerows(log)
+
+    if not DRY_RUN:
+        write_registry(ss, REGISTRY_TAB, registry)
+        for i in range(0, len(updates), 1000):
+            ss.values().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={
+                "valueInputOption": "RAW", "data": updates[i:i + 1000]}).execute()
+        if new_rows:
+            res = ss.values().append(spreadsheetId=SPREADSHEET_ID, range=f"{q}!A1",
+                                     valueInputOption="USER_ENTERED",
+                                     insertDataOption="INSERT_ROWS",
+                                     body={"values": new_rows}).execute()
+            # Date column as yyyy-mm-dd, like the rest of the table
+            m = re.search(r"![A-Z]+(\d+):[A-Z]+(\d+)", res.get("updates", {}).get("updatedRange", ""))
+            if m:
+                meta = ss.get(spreadsheetId=SPREADSHEET_ID,
+                              fields="sheets.properties(sheetId,title)").execute()
+                sid = next(s["properties"]["sheetId"] for s in meta["sheets"]
+                           if s["properties"]["title"] == SHEET_TAB)
+                ss.batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": [{"repeatCell": {
+                    "range": {"sheetId": sid, "startRowIndex": int(m.group(1)) - 1,
+                              "endRowIndex": int(m.group(2)),
+                              "startColumnIndex": C["date"], "endColumnIndex": C["date"] + 1},
+                    "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE",
+                                                                    "pattern": "yyyy-mm-dd"}}},
+                    "fields": "userEnteredFormat.numberFormat"}}]}).execute()
+
+    verb = "Planned" if DRY_RUN else "Done"
+    print(f"\n{verb}: {stats['new']} new row(s), {stats['likes']} likes, {stats['comments']} "
+          f"comments, {stats['followers']} follower cells, {stats['renamed']} handle cells "
+          f"(renames) updated. Creator IDs known: "
+          f"{sum(1 for r in registry.values() if r.get('ig_user_id'))}/{len(creators)}.")
+    print(f"Kept higher sheet value: {stats['kept_higher']} | Creators not readable: "
+          f"{stats['failed']} | Log: {LOG_CSV} | {time.time() - t0:.0f}s")
+    if DRY_RUN:
+        print("Check the log, then set DRY_RUN = False to write.")
+
+    # --- ClickUp summary ---
+    ig = lambda code: f"https://www.instagram.com/reel/{code}/"
+    lines = [f"**{BRAND_LABEL} white-list sync** {today.strftime('%Y-%m-%d')}"
+             f"{' (DRY RUN)' if DRY_RUN else ''}"]
+    if good:
+        mention = f"@{CLICKUP_NOTIFY_NAME} " if CLICKUP_NOTIFY_NAME and CLICKUP_SEND_TO != "dm" else ""
+        lines += ["", f"🔥 **Good performer{'s' if len(good) > 1 else ''}** {mention}"]
+        for g in good:
+            lines.append(f"- @{g['h']} {g['post']}: {g['likes']:,} likes ({g['why']})"
+                         f"{' NEW' if g['new'] else ''} [watch]({ig(g['link'])})")
+    if added:
+        lines += ["", f"✅ **{len(added)} new Reel{'s' if len(added) > 1 else ''} added**"]
+        for a in added:
+            perm = "" if a["can_run"] is True else " (no ad permission yet)"
+            lines.append(f"- @{a['h']} {a['post']}: {a['likes']:,} likes [watch]({ig(a['link'])}){perm}")
     else:
-        kept, basic, stats = discover_in_window()
+        lines += ["", "No new Reels."]
+    if renamed:
+        lines += ["", "✏️ **Renamed:** " + ", ".join(f"@{o} → @{n}" for o, n in renamed.items())]
+    if needs_check:
+        lines += ["", "⚠️ **Couldn't read (check the handle):** "
+                  + ", ".join(f"@{h} ([last post](https://{l}))" if l else f"@{h}"
+                              for h, l in needs_check)]
+    foll_creators = len({row[2] for row in log if row[0] == "update" and row[4] == "followers"})
+    lines += ["", f"Refreshed {stats['likes']} likes, {stats['comments']} comments, "
+                  f"follower counts for {foll_creators} creators."]
+    message = "\n".join(lines)
 
-    print(f"Scanned {stats['scanned']}: kept {len(kept)}, dropped {stats['not_reel']} non-Reel, "
-          f"{stats['date']} outside window, {stats['no_date']} missing date, "
-          f"{stats['fetch_failed']} unreadable.")
-
-    if ONLY_PERMISSIONED:
-        kept = [s for s in kept if s.get("can_run") is True]
-        print(f"{len(kept)} left after ONLY_PERMISSIONED.")
-    if not kept:
-        print("Nothing matched the filters.", file=sys.stderr)
-        sys.exit(0)
-
-    views = {}
-    if FETCH_VIEWS:
-        print(f"Fetching views for {len(kept)} media (batched)...")
-        views = fetch_views([(s["id"], basic.get(s["id"], {}).get("media_type")) for s in kept])
-
-    pulled_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    rows = [build_row(s, basic.get(s["id"], {}), views, pulled_at) for s in kept]
-    rows.sort(key=rank_key, reverse=True)
-
-    added, updated = push_to_sheet(rows, tab)
-    msg = f"Tab '{tab}': added {added} new row(s)"
-    if UPDATE_EXISTING:
-        msg += f", refreshed {updated} existing"
+    if not (added or good or renamed or needs_check or NOTIFY_WHEN_NOTHING_NEW):
+        return
+    if DRY_RUN and not NOTIFY_IN_DRY_RUN:
+        print("\n--- ClickUp message (not sent in dry run) ---\n" + message)
     else:
-        msg += f", skipped {len(rows) - added} already there"
-    print(msg + ".")
-
-    if ALSO_WRITE_CSV:
-        write_csv(rows)
-    print(f"Done in {time.time() - t0:.1f}s.")
+        clickup_post(message, notify=bool(good))
 
 
 if __name__ == "__main__":
-    main()
+    if "--clickup-check" in sys.argv:
+        clickup_check()
+        sys.exit(0)
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (0, None) and not DRY_RUN:
+            clickup_post(f"⚠️ **{BRAND_LABEL} white-list sync stopped:** {e.code}")
+        raise
+    except Exception as e:
+        if not DRY_RUN:
+            clickup_post(f"❌ **{BRAND_LABEL} white-list sync failed:** `{type(e).__name__}: {e}`",
+                         notify=True)
+        raise
